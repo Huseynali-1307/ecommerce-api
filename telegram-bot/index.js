@@ -169,20 +169,29 @@ app.post("/telegram-webhook", async (req, res) => {
   }
 });
 
-const server = app.listen(PORT, "0.0.0.0", () => {
+const PUBLIC_URL = process.env.RENDER_EXTERNAL_URL || "https://sone-telegram-publisher-fixed.onrender.com";
+
+const server = app.listen(PORT, "0.0.0.0", async () => {
   console.log(`SONÉ Telegram publisher listening on port ${PORT}`);
+  try {
+    const me = await bot.telegram.getMe();
+    console.log(`Telegram authenticated as @${me.username}`);
+    const webhookUrl = `${PUBLIC_URL}/telegram-webhook`;
+    await bot.telegram.setWebhook(webhookUrl, {
+      secret_token: WEBHOOK_SECRET,
+      allowed_updates: ["message"]
+    });
+    const info = await bot.telegram.getWebhookInfo();
+    if (info.url !== webhookUrl) throw new Error("Telegram webhook URL verification failed");
+    console.log("Telegram webhook configured and verified.");
+  } catch (error) {
+    console.error("Telegram startup verification failed:", error?.response?.description || error.message);
+  }
 });
 
 async function shutdown(signal) {
   console.log(`Received ${signal}; shutting down.`);
-  server.close(async () => {
-    try {
-      await bot.telegram.deleteWebhook({ drop_pending_updates: false });
-    } catch (error) {
-      console.error("Webhook cleanup error:", error?.message || error);
-    }
-    process.exit(0);
-  });
+  server.close(() => process.exit(0));
 }
 
 process.once("SIGTERM", () => shutdown("SIGTERM"));
