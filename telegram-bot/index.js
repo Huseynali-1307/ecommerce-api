@@ -158,15 +158,13 @@ bot.command("addproduct", async ctx => {
 });
 bot.command("setstock", async ctx => {
   if (!isAdmin(ctx)) return;
-  const raw = ctx.message.text.replace(/^\/setstock(?:@\w+)?\s*/i, "");
+  const raw = ctx.message.text.replace(/^\\/setstock(?:@\\w+)?\\s*/i, "");
   const [name, ...rest] = raw.split("|").map(s => s.trim());
   const stock = rest[0];
-  if (!name || !stock) return ctx.reply("Формат: /setstock Название товара | Остаток");
+  if (!name || stock === undefined) return ctx.reply("Формат: /setstock Название товара | Остаток");
   try {
-    if (supabase) {
-      const { error } = await supabase.from("sone_products").update({ stock, updated_at: new Date().toISOString() }).eq("name_key", name.toLocaleLowerCase("ru-RU"));
-      if (error) throw error;
-    } else {
+    if (catalogEnabled) await catalogRequest({ action: "update_stock", name, stock });
+    else {
       const key = name.toLocaleLowerCase("ru-RU"), old = fallbackCatalog.get(key);
       if (!old) return ctx.reply("Товар не найден.");
       old.stock = stock;
@@ -176,20 +174,19 @@ bot.command("setstock", async ctx => {
 });
 bot.command("orders", async ctx => {
   if (!isAdmin(ctx)) return;
-  if (!supabase) return ctx.reply("База заказов не подключена.");
+  if (!catalogEnabled) return ctx.reply("База заказов не подключена.");
   try {
-    const { data, error } = await supabase.from("sone_orders").select("*").eq("status", "new").order("created_at", { ascending: false }).limit(20);
-    if (error) throw error;
+    const { data } = await catalogRequest({ action: "orders" });
     if (!data?.length) return ctx.reply("Новых заявок пока нет.");
-    for (const o of data) await ctx.reply(`🧾 Заявка #${o.id}\nКлиент: ${o.customer_name || "не указано"}\nТелефон: ${o.phone || "не указан"}\nТовар: ${o.product_name || "не указан"}\nКоличество: ${o.quantity || "не указано"}\nАдрес: ${o.delivery_address || "не указан"}\nКомментарий: ${o.note || "—"}\nChat ID: ${o.telegram_chat_id}\nЗакрыть: /done ${o.id}`);
+    for (const o of data) await ctx.reply(`🧾 Заявка #${o.id}\\nКлиент: ${o.customer_name || "не указано"}\\nТелефон: ${o.phone || "не указан"}\\nТовар: ${o.product_name || "не указан"}\\nКоличество: ${o.quantity || "не указано"}\\nАдрес: ${o.delivery_address || "не указан"}\\nКомментарий: ${o.note || "—"}\\nChat ID: ${o.telegram_chat_id}\\nЗакрыть: /done ${o.id}`);
   } catch (error) { console.error(error.message); await ctx.reply("Не удалось загрузить заявки."); }
 });
 bot.command("done", async ctx => {
   if (!isAdmin(ctx) || !catalogEnabled) return;
-  const id = Number(ctx.message.text.split(/\s+/)[1]);
+  const id = Number(ctx.message.text.split(/\\s+/)[1]);
   if (!Number.isInteger(id)) return ctx.reply("Формат: /done ID заявки");
-  const { error } = await supabase.from("sone_orders").update({ status: "closed" }).eq("id", id);
-  if (error) return ctx.reply("Не удалось закрыть заявку.");
+  try { await catalogRequest({ action: "done", id }); }
+  catch { return ctx.reply("Не удалось закрыть заявку."); }
   await ctx.reply("✅ Заявка закрыта.");
 });
 
