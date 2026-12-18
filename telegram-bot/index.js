@@ -16,7 +16,9 @@ const WEBHOOK_SECRET = process.env.WEBHOOK_SECRET;
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY || "";
 const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-2.5-flash";
 const SUPABASE_URL = process.env.SUPABASE_URL || "";
-const SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY || "";
+const SUPABASE_PUBLISHABLE_KEY = process.env.SUPABASE_PUBLISHABLE_KEY || "";
+const SONE_ADMIN_SECRET = process.env.SONE_ADMIN_SECRET || "";
+const SUPABASE_FUNCTION_URL = SUPABASE_URL ? SUPABASE_URL + "/functions/v1/sone-catalog" : "";
 const PORT = Number(process.env.PORT || 10000);
 const PUBLIC_URL = process.env.RENDER_EXTERNAL_URL || "https://sone-telegram-publisher-fixed.onrender.com";
 
@@ -25,11 +27,19 @@ const app = express();
 app.use(express.json({ limit: "1mb" }));
 const sessions = new Map();
 const history = new Map();
-const supabase = SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY
-  ? createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, { auth: { persistSession: false, autoRefreshToken: false } })
-  : null;
 const fallbackCatalog = new Map();
-
+const catalogEnabled = Boolean(SUPABASE_URL && SUPABASE_PUBLISHABLE_KEY && SONE_ADMIN_SECRET);
+async function catalogRequest(payload) {
+  if (!catalogEnabled) throw new Error("Supabase catalog API is not configured");
+  const response = await fetch(SUPABASE_FUNCTION_URL, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "apikey": SUPABASE_PUBLISHABLE_KEY, "x-sone-admin": SONE_ADMIN_SECRET },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(15000)
+  });
+  if (!response.ok) throw new Error(`Catalog API HTTP ${response.status}: ${(await response.text()).slice(0,180)}`);
+  return response.json();
+}
 function isAdmin(ctx) { return String(ctx.from?.id || "") === ADMIN_ID; }
 function isPrivate(ctx) { return ctx.chat?.type === "private"; }
 
@@ -42,10 +52,9 @@ function formatRubles(raw) {
 }
 function priceNumber(raw) { return Number(String(raw).replace(/\s/g, "").replace(",", ".")); }
 async function getCatalog() {
-  if (supabase) {
-    const { data, error } = await supabase.from("sone_products").select("name,price,stock,details,active").eq("active", true).order("name");
-    if (error) throw error;
-    return data || [];
+  if (catalogEnabled) {
+    const result = await catalogRequest({ action: "list" });
+    return result.data || [];
   }
   return [...fallbackCatalog.values()];
 }
@@ -55,13 +64,9 @@ async function catalogText() {
   return products.map((p, i) => `${i + 1}. ${p.name} — ${formatRubles(p.price)} ₽; наличие: ${p.stock}; ${p.details || "без дополнительных сведений"}`).join("\n");
 }
 async function saveProduct(name, priceRaw, stock, details) {
-  const row = { name, name_key: name.toLocaleLowerCase("ru-RU"), price: priceNumber(priceRaw), stock, details, active: true, updated_at: new Date().toISOString() };
-  if (supabase) {
-    const { error } = await supabase.from("sone_products").upsert(row, { onConflict: "name_key" });
-    if (error) throw error;
-  } else {
-    fallbackCatalog.set(row.name_key, row);
-  }
+  const row = { name, price: priceNumber(priceRaw), stock, details };
+  if (catalogEnabled) await catalogRequest({ action: "upsert", product: row });
+  else fallbackCatalog.set(name.toLocaleLowerCase("ru-RU"), row);
 }
 async function tellAdmin(ctx, reason) {
   const u = ctx.from || {};
