@@ -178,7 +178,7 @@ bot.command("orders", async ctx => {
   try {
     const { data } = await catalogRequest({ action: "orders" });
     if (!data?.length) return ctx.reply("Новых заявок пока нет.");
-    for (const o of data) await ctx.reply(`🧾 Заявка #${o.id}\\nКлиент: ${o.customer_name || "не указано"}\\nТелефон: ${o.phone || "не указан"}\\nТовар: ${o.product_name || "не указан"}\\nКоличество: ${o.quantity || "не указано"}\\nАдрес: ${o.delivery_address || "не указан"}\\nКомментарий: ${o.note || "—"}\\nChat ID: ${o.telegram_chat_id}\\nЗакрыть: /done ${o.id}`);
+    for (const o of data) await ctx.reply(`🧾 Заявка #${o.id}\nКлиент: ${o.customer_name || "не указано"}\nТелефон: ${o.phone || "не указан"}\nТовар: ${o.product_name || "не указан"}\nКоличество: ${o.quantity || "не указано"}\nАдрес: ${o.delivery_address || "не указан"}\nКомментарий: ${o.note || "—"}\nChat ID: ${o.telegram_chat_id}\nЗакрыть: /done ${o.id}`);
   } catch (error) { console.error(error.message); await ctx.reply("Не удалось загрузить заявки."); }
 });
 bot.command("done", async ctx => {
@@ -189,7 +189,6 @@ bot.command("done", async ctx => {
   catch { return ctx.reply("Не удалось закрыть заявку."); }
   await ctx.reply("✅ Заявка закрыта.");
 });
-
 bot.command("reply", async ctx => {
   if (!isAdmin(ctx)) return;
   const raw = ctx.message.text.replace(/^\/reply(?:@\w+)?\s*/i, "");
