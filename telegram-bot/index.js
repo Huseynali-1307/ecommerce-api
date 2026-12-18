@@ -8,31 +8,27 @@ for (const key of required) {
     process.exit(1);
   }
 }
-
 const BOT_TOKEN = process.env.BOT_TOKEN;
 const ADMIN_ID = String(process.env.ADMIN_ID);
 const CHANNEL_ID = process.env.CHANNEL_ID;
 const WEBHOOK_SECRET = process.env.WEBHOOK_SECRET;
+const GEMINI_API_KEY = process.env.GEMINI_API_KEY || "";
+const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-2.5-flash";
 const PORT = Number(process.env.PORT || 10000);
 const PUBLIC_URL = process.env.RENDER_EXTERNAL_URL || "https://sone-telegram-publisher-fixed.onrender.com";
 
 const bot = new Telegraf(BOT_TOKEN);
 const app = express();
 app.use(express.json({ limit: "1mb" }));
-
 const sessions = new Map();
-const pendingReplies = new Map();
+const catalog = new Map();
+const history = new Map();
 
-function isAdmin(ctx) {
-  return String(ctx.from?.id || "") === ADMIN_ID;
-}
-
-function isPrivate(ctx) {
-  return ctx.chat?.type === "private";
-}
+function isAdmin(ctx) { return String(ctx.from?.id || "") === ADMIN_ID; }
+function isPrivate(ctx) { return ctx.chat?.type === "private"; }
 
 function formatRubles(raw) {
-  const normalized = raw.trim().replace(/\s/g, "").replace(",", ".");
+  const normalized = String(raw).trim().replace(/\s/g, "").replace(",", ".");
   if (!/^\d+(?:\.\d{1,2})?$/.test(normalized)) return null;
   const amount = Number(normalized);
   if (!Number.isFinite(amount) || amount <= 0 || amount > 100000000) return null;
@@ -42,222 +38,213 @@ function formatRubles(raw) {
   }).format(amount);
 }
 
-function customerWelcome() {
-  return [
-    "Здравствуйте! 🤍 Вы написали в SONÉ beauty and wear.",
-    "",
-    "Напишите, какой товар вас интересует. Мы уточним наличие, стоимость и доставку и ответим вам.",
-    "Для быстрого ответа можете отправить фото или название товара."
-  ].join("\n");
+function catalogText() {
+  if (!catalog.size) return "Каталог пока не заполнен. Уточняйте наличие у менеджера.";
+  return [...catalog.values()].map((p, i) =>
+    `${i + 1}. ${p.name} — ${p.price} ₽; наличие: ${p.stock}; ${p.details || "без дополнительных сведений"}`
+  ).join("\n");
 }
 
-async function notifyAdmin(ctx, description) {
-  const from = ctx.from || {};
+async function tellAdmin(ctx, reason) {
+  const u = ctx.from || {};
+  const who = [u.first_name, u.last_name].filter(Boolean).join(" ") || "Клиент";
+  const username = u.username ? `@${u.username}` : "без username";
   const chatId = String(ctx.chat.id);
-  const label = [from.first_name, from.last_name].filter(Boolean).join(" ") || "Клиент";
-  const username = from.username ? `@${from.username}` : "без username";
-  const header = [
-    "📩 НОВОЕ ОБРАЩЕНИЕ SONÉ",
-    `Клиент: ${label} (${username})`,
-    `Chat ID: ${chatId}`,
-    `Сообщение: ${description}`,
-    "",
-    `Ответить: /reply ${chatId} текст`
-  ].join("\n");
-  await bot.telegram.sendMessage(ADMIN_ID, header);
-  if (ctx.message?.message_id) {
-    await bot.telegram.copyMessage(ADMIN_ID, ctx.chat.id, ctx.message.message_id);
+  await bot.telegram.sendMessage(ADMIN_ID,
+    `📩 SONÉ — требуется менеджер\nКлиент: ${who} (${username})\nChat ID: ${chatId}\nПричина: ${reason}\nОтвет: /reply ${chatId} текст`);
+  if (ctx.message?.message_id) await bot.telegram.copyMessage(ADMIN_ID, ctx.chat.id, ctx.message.message_id);
+}
+
+async function askGemini(question, chatId) {
+  if (!GEMINI_API_KEY) return null;
+  const previous = history.get(chatId) || [];
+  const system = [
+    "Ты — вежливый русскоязычный консультант магазина SONÉ beauty and wear.",
+    "Отвечай кратко, доброжелательно и только на русском языке.",
+    "Используй только факты из каталога ниже. Не выдумывай цены, остатки, оттенки, состав, оригинальность, сроки или стоимость доставки.",
+    "Если данных недостаточно, скажи, что уточнишь у менеджера, и верни точный маркер NEED_MANAGER в начале ответа.",
+    "Не обещай наличие, если в каталоге указано 0 или неизвестно.",
+    "Каталог SONÉ:\n" + catalogText(),
+    "Правила доставки: доставка и её стоимость согласуются с менеджером; не называй сроки и тарифы без подтверждения."
+  ].join("\n\n");
+  const contents = [
+    ...previous.slice(-8),
+    { role: "user", parts: [{ text: question }] }
+  ];
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
+  const response = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      systemInstruction: { parts: [{ text: system }] },
+      contents,
+      generationConfig: { temperature: 0.25, maxOutputTokens: 350 }
+    }),
+    signal: AbortSignal.timeout(20000)
+  });
+  if (!response.ok) {
+    const body = await response.text();
+    const err = new Error(`Gemini API ${response.status}: ${body.slice(0, 300)}`);
+    err.status = response.status;
+    throw err;
+  }
+  const data = await response.json();
+  const answer = data.candidates?.[0]?.content?.parts?.map(p => p.text || "").join("").trim();
+  if (!answer) throw new Error("Gemini returned an empty response");
+  const next = [...contents, { role: "model", parts: [{ text: answer }] }].slice(-10);
+  history.set(chatId, next);
+  return answer;
+}
+
+async function answerCustomer(ctx, question) {
+  try {
+    const answer = await askGemini(question, String(ctx.chat.id));
+    if (!answer) {
+      await tellAdmin(ctx, "Gemini API ключ не настроен; требуется ответ менеджера.");
+      await ctx.reply("Спасибо за сообщение! 🤍 Я передала вопрос менеджеру SONÉ. Мы скоро ответим вам здесь.");
+      return;
+    }
+    if (answer.startsWith("NEED_MANAGER")) {
+      await tellAdmin(ctx, question);
+      await ctx.reply(answer.replace(/^NEED_MANAGER\s*/, "") || "Уточню эту информацию у менеджера и вернусь к вам. 🤍");
+      return;
+    }
+    await ctx.reply(answer);
+  } catch (error) {
+    console.error("Gemini error:", error?.message || error);
+    await tellAdmin(ctx, `Gemini временно недоступен (HTTP ${error.status || "network"}).`);
+    await ctx.reply("Извините, сейчас уточню информацию у менеджера SONÉ. 🤍");
   }
 }
 
-bot.start(async (ctx) => {
+bot.start(async ctx => {
   if (!isPrivate(ctx)) return;
   if (isAdmin(ctx)) {
-    sessions.delete(ctx.from.id);
-    await ctx.reply(
-      "✨ SONÉ — панель администратора\n\n" +
-      "Для публикации отправьте фото товара. Затем введите название и цену.\n" +
-      "Для ответа клиенту: /reply CHAT_ID текст\n" +
-      "Для отмены публикации: /cancel"
-    );
+    await ctx.reply("✨ SONÉ — панель администратора\nФото → название → цена: публикация в канале.\n/addproduct название | цена | остаток | описание — добавить товар в каталог.\n/products — показать каталог.\n/reply CHAT_ID текст — ответить клиенту.\n/cancel — отменить публикацию.");
+  } else {
+    await ctx.reply("Здравствуйте! 🤍 Вы написали в SONÉ beauty and wear. Чем могу помочь? Напишите название товара или задайте вопрос о заказе.");
+  }
+});
+
+bot.command("help", async ctx => {
+  if (isPrivate(ctx) && !isAdmin(ctx)) await ctx.reply("Напишите название товара или задайте вопрос о заказе. Если потребуется, менеджер подключится к диалогу. 🤍");
+});
+
+bot.command("products", async ctx => {
+  if (!isAdmin(ctx)) return;
+  await ctx.reply(catalogText());
+});
+
+bot.command("addproduct", async ctx => {
+  if (!isAdmin(ctx)) return;
+  const raw = ctx.message.text.replace(/^\/addproduct(?:@\w+)?\s*/i, "");
+  const parts = raw.split("|").map(s => s.trim());
+  if (parts.length < 3 || !parts[0] || !formatRubles(parts[1]) || !parts[2]) {
+    await ctx.reply("Формат:\n/addproduct Название | Цена | Остаток | Описание\nПример: /addproduct NARS Orgasm | 2399 | 4 | Румяна, оттенок Orgasm");
     return;
   }
-  await ctx.reply(customerWelcome());
+  const [name, priceRaw, stock, details = ""] = parts;
+  catalog.set(name.toLowerCase(), { name, price: formatRubles(priceRaw), stock, details });
+  await ctx.reply(`✅ Добавлено в каталог:\n${name} — ${formatRubles(priceRaw)} ₽\nОстаток: ${stock}`);
 });
 
-bot.command("help", async (ctx) => {
-  if (!isPrivate(ctx)) return;
-  await ctx.reply(customerWelcome());
-});
-
-bot.command("cancel", async (ctx) => {
-  if (!isAdmin(ctx)) return;
-  sessions.delete(ctx.from.id);
-  await ctx.reply("❌ Публикация отменена. Отправьте новое фото, чтобы начать заново.");
-});
-
-bot.command("reply", async (ctx) => {
+bot.command("reply", async ctx => {
   if (!isAdmin(ctx)) return;
   const raw = ctx.message.text.replace(/^\/reply(?:@\w+)?\s*/i, "");
   const match = raw.match(/^(\d+)\s+([\s\S]+)$/);
-  if (!match) {
-    await ctx.reply("Формат: /reply CHAT_ID текст ответа");
-    return;
-  }
-  const [, chatId, message] = match;
+  if (!match) return ctx.reply("Формат: /reply CHAT_ID текст ответа");
   try {
-    await bot.telegram.sendMessage(chatId, message);
+    await bot.telegram.sendMessage(match[1], match[2]);
     await ctx.reply("✅ Ответ отправлен клиенту.");
   } catch (error) {
-    console.error("Customer reply failed:", error?.response?.description || error.message);
-    await ctx.reply("❌ Не удалось отправить ответ. Проверьте Chat ID и доступность чата.");
+    console.error("Reply failed:", error?.response?.description || error.message);
+    await ctx.reply("❌ Не удалось отправить ответ клиенту.");
   }
 });
 
-bot.on("photo", async (ctx) => {
+bot.command("cancel", async ctx => {
+  if (!isAdmin(ctx)) return;
+  sessions.delete(ctx.from.id);
+  await ctx.reply("Публикация отменена.");
+});
+
+bot.on("photo", async ctx => {
   if (!isPrivate(ctx)) return;
   if (!isAdmin(ctx)) {
-    try {
-      await notifyAdmin(ctx, "Фото товара / изображения");
-      await ctx.reply("Спасибо! 🤍 Фото передано нашему менеджеру. Мы скоро ответим.");
-    } catch (error) {
-      console.error("Admin notification failed:", error?.message || error);
-      await ctx.reply("Не удалось передать сообщение. Пожалуйста, попробуйте ещё раз позже.");
-    }
+    await tellAdmin(ctx, "Клиент отправил фото товара.");
+    await ctx.reply("Спасибо! 🤍 Фото передано менеджеру SONÉ.");
     return;
   }
-
-  const photos = ctx.message.photo;
-  const photo = photos[photos.length - 1].file_id;
+  const photo = ctx.message.photo.at(-1).file_id;
   sessions.set(ctx.from.id, { photo, step: "name" });
-  await ctx.reply("🛍 Введите название товара для публикации:");
+  await ctx.reply("🛍 Введите название товара:");
 });
 
-bot.on("text", async (ctx) => {
+bot.on("text", async ctx => {
   if (!isPrivate(ctx)) return;
-  if (isAdmin(ctx)) {
-    const session = sessions.get(ctx.from.id);
-    if (!session) return;
-    const value = ctx.message.text.trim();
-    if (!value || value.startsWith("/")) return;
-
-    if (session.step === "name") {
-      if (value.length > 180) {
-        await ctx.reply("Название слишком длинное. Введите не более 180 символов:");
-        return;
-      }
-      session.name = value;
-      session.step = "price";
-      await ctx.reply("💰 Введите цену товара в рублях (например: 4500):");
-      return;
-    }
-
-    if (session.step === "price") {
-      const formatted = formatRubles(value);
-      if (!formatted) {
-        await ctx.reply("Введите корректную положительную цену в рублях. Например: 4500 или 4500,50.");
-        return;
-      }
-      const caption = `✨ ${session.name}\n\n💰 Цена: ${formatted} ₽\n\n🛍 SONÉ beauty and wear`;
-      try {
-        await bot.telegram.sendPhoto(CHANNEL_ID, session.photo, { caption });
-        sessions.delete(ctx.from.id);
-        await ctx.reply("✅ Товар опубликован в канале SONÉ!");
-      } catch (error) {
-        console.error("Telegram publish failed:", error?.response?.description || error.message);
-        await ctx.reply("❌ Не удалось опубликовать товар. Проверьте права бота администратора канала.");
-      }
-    }
+  if (!isAdmin(ctx)) {
+    const text = ctx.message.text.trim();
+    if (text.startsWith("/")) return;
+    await answerCustomer(ctx, text);
     return;
   }
-
-  const text = ctx.message.text.trim();
-  if (!text || text.startsWith("/")) {
-    await ctx.reply(customerWelcome());
-    return;
+  const session = sessions.get(ctx.from.id);
+  if (!session) return;
+  const value = ctx.message.text.trim();
+  if (!value || value.startsWith("/")) return;
+  if (session.step === "name") {
+    if (value.length > 180) return ctx.reply("Название слишком длинное. Введите до 180 символов.");
+    session.name = value;
+    session.step = "price";
+    return ctx.reply("💰 Введите цену в рублях (например, 4500):");
   }
-  try {
-    await notifyAdmin(ctx, text.slice(0, 700));
-    await ctx.reply("Спасибо за сообщение! 🤍 Я передала его менеджеру SONÉ. Мы ответим вам здесь.");
-  } catch (error) {
-    console.error("Admin notification failed:", error?.message || error);
-    await ctx.reply("Сейчас не удалось передать сообщение менеджеру. Пожалуйста, попробуйте позже.");
-  }
-});
-
-bot.on("message", async (ctx) => {
-  if (!isPrivate(ctx) || isAdmin(ctx)) return;
-  try {
-    await notifyAdmin(ctx, "Сообщение / вложение от клиента");
-    await ctx.reply("Спасибо! 🤍 Ваше сообщение передано менеджеру SONÉ. Мы скоро ответим.");
-  } catch (error) {
-    console.error("Admin notification failed:", error?.message || error);
-    await ctx.reply("Не удалось передать сообщение менеджеру. Попробуйте ещё раз позже.");
-  }
-});
-
-bot.catch((error) => {
-  console.error("Telegram update error:", error?.message || error);
-});
-
-app.get("/", (_req, res) => {
-  res.status(200).json({ status: "ok", service: "sone-telegram-sales-assistant" });
-});
-
-app.get("/healthz", (_req, res) => {
-  res.status(200).send("ok");
-});
-
-app.get("/setup-webhook", async (req, res) => {
-  if (req.query.secret !== WEBHOOK_SECRET) return res.status(403).send("Forbidden");
-  try {
-    const webhookUrl = `${req.protocol}://${req.get("host")}/telegram-webhook`;
-    await bot.telegram.setWebhook(webhookUrl, {
-      secret_token: WEBHOOK_SECRET,
-      allowed_updates: ["message"]
-    });
-    const info = await bot.telegram.getWebhookInfo();
-    return res.status(200).json({ ok: true, webhook: info.url, pending_update_count: info.pending_update_count });
-  } catch (error) {
-    console.error("Webhook setup failed:", error?.response?.description || error.message);
-    return res.status(500).json({ ok: false, error: "Webhook setup failed. Check server logs." });
+  if (session.step === "price") {
+    const formatted = formatRubles(value);
+    if (!formatted) return ctx.reply("Введите корректную цену, например 4500.");
+    try {
+      await bot.telegram.sendPhoto(CHANNEL_ID, session.photo, {
+        caption: `✨ ${session.name}\n\n💰 Цена: ${formatted} ₽\n\n🛍 SONÉ beauty and wear`
+      });
+      sessions.delete(ctx.from.id);
+      await ctx.reply("✅ Товар опубликован в канале SONÉ!");
+    } catch (error) {
+      console.error("Publish failed:", error?.response?.description || error.message);
+      await ctx.reply("❌ Не удалось опубликовать товар. Проверьте права бота в канале.");
+    }
   }
 });
 
+bot.on("message", async ctx => {
+  if (!isPrivate(ctx) || isAdmin(ctx) || ctx.message?.text || ctx.message?.photo) return;
+  await tellAdmin(ctx, "Клиент отправил вложение.");
+  await ctx.reply("Спасибо! 🤍 Передала сообщение менеджеру SONÉ.");
+});
+
+bot.catch(err => console.error("Telegram update error:", err?.message || err));
+
+app.get("/", (_req, res) => res.json({ status: "ok", service: "sone-gemini-sales-assistant", geminiConfigured: Boolean(GEMINI_API_KEY) }));
+app.get("/healthz", (_req, res) => res.status(200).send("ok"));
 app.post("/telegram-webhook", async (req, res) => {
-  if (req.get("X-Telegram-Bot-Api-Secret-Token") !== WEBHOOK_SECRET) {
-    return res.status(403).send("Forbidden");
-  }
-  try {
-    await bot.handleUpdate(req.body);
-    return res.sendStatus(200);
-  } catch (error) {
-    console.error("Webhook handler failed:", error?.message || error);
-    return res.sendStatus(500);
-  }
+  if (req.get("X-Telegram-Bot-Api-Secret-Token") !== WEBHOOK_SECRET) return res.sendStatus(403);
+  try { await bot.handleUpdate(req.body); res.sendStatus(200); }
+  catch (error) { console.error("Webhook failed:", error?.message || error); res.sendStatus(500); }
 });
 
 const server = app.listen(PORT, "0.0.0.0", async () => {
-  console.log("SONÉ Telegram sales assistant listening.");
+  console.log("SONÉ Gemini sales assistant starting.");
   try {
     const me = await bot.telegram.getMe();
     console.log(`Telegram authenticated as @${me.username}`);
     const webhookUrl = `${PUBLIC_URL}/telegram-webhook`;
-    await bot.telegram.setWebhook(webhookUrl, {
-      secret_token: WEBHOOK_SECRET,
-      allowed_updates: ["message"]
-    });
+    await bot.telegram.setWebhook(webhookUrl, { secret_token: WEBHOOK_SECRET, allowed_updates: ["message"] });
     const info = await bot.telegram.getWebhookInfo();
-    if (info.url !== webhookUrl) throw new Error("Telegram webhook URL verification failed");
-    console.log("Telegram webhook configured and verified.");
+    if (info.url !== webhookUrl) throw new Error("Webhook verification failed");
+    console.log("Telegram webhook verified.");
+    console.log(GEMINI_API_KEY ? `Gemini configured: ${GEMINI_MODEL}` : "Gemini key missing; safe manager handoff enabled.");
   } catch (error) {
-    console.error("Telegram startup verification failed:", error?.response?.description || error.message);
+    console.error("Startup verification failed:", error?.response?.description || error.message);
   }
 });
-
-function shutdown(signal) {
-  console.log(`Received ${signal}; shutting down.`);
-  server.close(() => process.exit(0));
-}
+function shutdown(signal) { console.log(`Received ${signal}; shutting down.`); server.close(() => process.exit(0)); }
 process.once("SIGTERM", () => shutdown("SIGTERM"));
 process.once("SIGINT", () => shutdown("SIGINT"));
