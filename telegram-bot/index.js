@@ -148,7 +148,7 @@ bot.command("addproduct", async ctx => {
   }
   try {
     await saveProduct(parts[0], parts[1], parts[2], parts[3] || "");
-    await ctx.reply(`✅ Сохранено в ${supabase ? "постоянном каталоге" : "временной памяти"}:\n${parts[0]} — ${formatRubles(parts[1])} ₽\nОстаток: ${parts[2]}`);
+    await ctx.reply(`✅ Сохранено в ${catalogEnabled ? "постоянном каталоге" : "временной памяти"}:\n${parts[0]} — ${formatRubles(parts[1])} ₽\nОстаток: ${parts[2]}`);
   } catch (error) { console.error("Save product failed:", error.message); await ctx.reply("❌ Не удалось сохранить товар в каталог."); }
 });
 bot.command("setstock", async ctx => {
@@ -180,7 +180,7 @@ bot.command("orders", async ctx => {
   } catch (error) { console.error(error.message); await ctx.reply("Не удалось загрузить заявки."); }
 });
 bot.command("done", async ctx => {
-  if (!isAdmin(ctx) || !supabase) return;
+  if (!isAdmin(ctx) || !catalogEnabled) return;
   const id = Number(ctx.message.text.split(/\s+/)[1]);
   if (!Number.isInteger(id)) return ctx.reply("Формат: /done ID заявки");
   const { error } = await supabase.from("sone_orders").update({ status: "closed" }).eq("id", id);
@@ -251,7 +251,7 @@ bot.on("message", async ctx => {
 });
 bot.catch(err => console.error("Telegram update error:", err?.message || err));
 
-app.get("/", (_req, res) => res.json({ status: "ok", service: "sone-gemini-sales-assistant", geminiConfigured: Boolean(GEMINI_API_KEY), catalogStorage: supabase ? "supabase" : "memory" }));
+app.get("/", (_req, res) => res.json({ status: "ok", service: "sone-gemini-sales-assistant", geminiConfigured: Boolean(GEMINI_API_KEY), catalogStorage: catalogEnabled ? "supabase-edge" : "memory" }));
 app.get("/healthz", (_req, res) => res.status(200).send("ok"));
 app.post("/telegram-webhook", async (req, res) => {
   if (req.get("X-Telegram-Bot-Api-Secret-Token") !== WEBHOOK_SECRET) return res.sendStatus(403);
@@ -269,7 +269,7 @@ const server = app.listen(PORT, "0.0.0.0", async () => {
     if (info.url !== webhookUrl) throw new Error("Webhook verification failed");
     console.log("Telegram webhook verified.");
     console.log(GEMINI_API_KEY ? `Gemini configured: ${GEMINI_MODEL}` : "Gemini key missing; safe manager handoff enabled.");
-    console.log(supabase ? "Supabase persistent catalog connected." : "Supabase env missing; using memory fallback.");
+    console.log(catalogEnabled ? "Supabase persistent catalog connected through Edge Function." : "Supabase catalog env missing; using memory fallback.");
   } catch (error) { console.error("Startup verification failed:", error?.response?.description || error.message); }
 });
 function shutdown(signal) { console.log(`Received ${signal}; shutting down.`); server.close(() => process.exit(0)); }
