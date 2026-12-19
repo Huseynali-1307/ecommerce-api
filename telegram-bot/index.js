@@ -1,6 +1,5 @@
 const express = require("express");
 const { Telegraf } = require("telegraf");
-const { createClient } = require("@supabase/supabase-js");
 
 const required = ["BOT_TOKEN", "ADMIN_ID", "CHANNEL_ID", "WEBHOOK_SECRET"];
 for (const key of required) {
@@ -158,7 +157,7 @@ bot.command("addproduct", async ctx => {
 });
 bot.command("setstock", async ctx => {
   if (!isAdmin(ctx)) return;
-  const raw = ctx.message.text.replace(/^\\/setstock(?:@\\w+)?\\s*/i, "");
+  const raw = ctx.message.text.replace(/^\/setstock(?:@\\w+)?\s*/i, "");
   const [name, ...rest] = raw.split("|").map(s => s.trim());
   const stock = rest[0];
   if (!name || stock === undefined) return ctx.reply("Формат: /setstock Название товара | Остаток");
@@ -183,7 +182,7 @@ bot.command("orders", async ctx => {
 });
 bot.command("done", async ctx => {
   if (!isAdmin(ctx) || !catalogEnabled) return;
-  const id = Number(ctx.message.text.split(/\\s+/)[1]);
+  const id = Number(ctx.message.text.split(/\s+/)[1]);
   if (!Number.isInteger(id)) return ctx.reply("Формат: /done ID заявки");
   try { await catalogRequest({ action: "done", id }); }
   catch { return ctx.reply("Не удалось закрыть заявку."); }
