@@ -136,7 +136,7 @@ bot.start(async ctx => {
   }
 });
 bot.command("help", async ctx => {
-  if (isPrivate(ctx) && !isAdmin(ctx)) await ctx.reply("Напишите название товара или задайте вопрос о заказе. Если потребуется, менеджер подключится к диалогу. 🤍");
+  if (isPrivate(ctx) && !isAdmin(ctx)) await ctx.reply("Напишите название товара или задайте вопрос о заказе. Для заявки используйте /order. Если потребуется, менеджер подключится к диалогу. 🤍");
 });
 bot.command("products", async ctx => {
   if (!isAdmin(ctx)) return;
@@ -157,7 +157,7 @@ bot.command("addproduct", async ctx => {
 });
 bot.command("setstock", async ctx => {
   if (!isAdmin(ctx)) return;
-  const raw = ctx.message.text.replace(/^\/setstock(?:@\\w+)?\s*/i, "");
+  const raw = ctx.message.text.replace(/^\/setstock(?:@\w+)?\s*/i, "");
   const [name, ...rest] = raw.split("|").map(s => s.trim());
   const stock = rest[0];
   if (!name || stock === undefined) return ctx.reply("Формат: /setstock Название товара | Остаток");
@@ -170,6 +170,18 @@ bot.command("setstock", async ctx => {
     }
     await ctx.reply("✅ Остаток обновлён.");
   } catch (error) { console.error(error.message); await ctx.reply("Не удалось изменить остаток."); }
+});
+bot.command("order", async ctx => {
+  if (!isPrivate(ctx) || isAdmin(ctx)) return;
+  sessions.set(ctx.from.id, { kind: "order", step: "product", order: { telegram_chat_id: String(ctx.chat.id) } });
+  await ctx.reply("🛍 Оформим заявку SONÉ. Напишите название товара:");
+});
+bot.command("cancelorder", async ctx => {
+  if (!isPrivate(ctx) || isAdmin(ctx)) return;
+  const current = sessions.get(ctx.from.id);
+  if (current?.kind !== "order") return ctx.reply("Сейчас нет активной заявки.");
+  sessions.delete(ctx.from.id);
+  await ctx.reply("Заявка отменена. Если понадобится помощь, просто напишите нам. 🤍");
 });
 bot.command("orders", async ctx => {
   if (!isAdmin(ctx)) return;
@@ -216,6 +228,38 @@ bot.on("text", async ctx => {
   if (!isPrivate(ctx)) return;
   if (!isAdmin(ctx)) {
     const text = ctx.message.text.trim();
+    const current = sessions.get(ctx.from.id);
+    if (current?.kind === "order") {
+      if (text.startsWith("/")) return;
+      const o = current.order;
+      if (current.step === "product") { o.product_name = text.slice(0,180); current.step = "quantity"; return ctx.reply("Количество товара:"); }
+      if (current.step === "quantity") {
+        const qty = Number(text);
+        if (!Number.isInteger(qty) || qty < 1 || qty > 99) return ctx.reply("Укажите количество целым числом от 1 до 99.");
+        o.quantity = qty; current.step = "customer_name"; return ctx.reply("Ваше имя и фамилия:");
+      }
+      if (current.step === "customer_name") { o.customer_name = text.slice(0,120); current.step = "phone"; return ctx.reply("Номер телефона для связи:"); }
+      if (current.step === "phone") {
+        if (text.length < 5 || text.length > 40) return ctx.reply("Пожалуйста, укажите корректный номер телефона.");
+        o.phone = text; current.step = "delivery_address"; return ctx.reply("Адрес доставки (если самовывоз — напишите «самовывоз»):");
+      }
+      if (current.step === "delivery_address") { o.delivery_address = text.slice(0,300); current.step = "note"; return ctx.reply("Комментарий к заявке или «нет»:"); }
+      if (current.step === "note") {
+        o.note = text.slice(0,500) === "нет" ? "" : text.slice(0,500);
+        try {
+          const saved = await catalogRequest({ action: "new_order", order: o });
+          sessions.delete(ctx.from.id);
+          await bot.telegram.sendMessage(ADMIN_ID, "🧾 Новая заявка SONÉ #" + saved.id + "\nКлиент: " + o.customer_name + "\nТелефон: " + o.phone + "\nТовар: " + o.product_name + "\nКоличество: " + o.quantity + "\nАдрес: " + o.delivery_address + "\nКомментарий: " + (o.note || "—") + "\nChat ID: " + o.telegram_chat_id + "\nЗакрыть: /done " + saved.id);
+          return ctx.reply("✅ Ваша заявка принята! Менеджер SONÉ свяжется с вами для подтверждения наличия, стоимости и доставки. 🤍");
+        } catch (error) {
+          console.error("Order save failed:", error.message);
+          sessions.delete(ctx.from.id);
+          await tellAdmin(ctx, "Клиент пытался оформить заявку, но база временно недоступна. Данные: " + JSON.stringify(o));
+          return ctx.reply("Извините, сейчас не удалось сохранить заявку автоматически. Я передала ваши данные менеджеру, он свяжется с вами здесь. 🤍");
+        }
+      }
+      return;
+    }
     if (text.startsWith("/")) return;
     await answerCustomer(ctx, text);
     return;
@@ -236,7 +280,7 @@ bot.on("text", async ctx => {
     try {
       await bot.telegram.sendPhoto(CHANNEL_ID, session.photo, { caption: `✨ ${session.name}\n\n💰 Цена: ${formatted} ₽\n\n🛍 SONÉ beauty and wear` });
       sessions.delete(ctx.from.id);
-      if (supabase) {
+      if (catalogEnabled) {
         try { await saveProduct(session.name, formatted, "уточняйте", "Опубликовано в канале"); }
         catch (e) { console.error("Catalog sync after publish failed:", e.message); }
       }
